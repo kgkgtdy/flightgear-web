@@ -1,0 +1,147 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>FlightGear (WebAssembly)</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:monospace;color:#ccc}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+#status{position:fixed;left:8px;bottom:8px;max-width:90vw;font-size:12px;white-space:pre-wrap;pointer-events:none;text-shadow:0 0 3px #000}
+</style></head>
+<body>
+<canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading… (first start rebuilds the navigation database and takes a few minutes)</div>
+<script>
+var status=document.getElementById('status');window.__quiet=true;setInterval(function(){if((window.__drawsScreen||0)>300&&!window.__running){window.__running=true;status.textContent='';}},2000);
+var missing=new Set(); window.__missing=missing; window.__log=[];
+var Module={getPreloadedPackage:function(name,size){if(name.indexOf('fgdata.data')<0)return undefined;return (async function(){var N=5,parts=[],tot=0;for(var i=0;i<N;i++){var r=await fetch('fgdata.data.part'+String(i).padStart(3,'0'));if(!r.ok)throw new Error('part '+i+' '+r.status);var b=new Uint8Array(await r.arrayBuffer());parts.push(b);tot+=b.length;status.textContent='Downloading game data '+Math.round((i+1)*100/N)+'%';}var out=new Uint8Array(tot),o=0;parts.forEach(function(b){out.set(b,o);o+=b.length;});return out.buffer;})();},
+  canvas:document.getElementById('canvas'),
+  arguments:(new URLSearchParams(location.search).get("args")?JSON.parse(new URLSearchParams(location.search).get("args")):["--fg-root=/fgdata","--fg-scenery=/scenery",
+    "--aircraft=ufo","--airport=KSFO","--disable-terrasync","--disable-sound","--disable-real-weather-fetch",
+    "--disable-ai-models","--timeofday=noon","--prop:/sim/sceneryloaded-override=true","--prop:/sim/rendering/shaders/quality-level=0","--log-level=warn"]),
+  print:t=>{if(window.__log.length<5000)window.__log.push(t);console.log(t);if(!window.__running)status.textContent=t.slice(0,200)},
+  printErr:t=>{if(window.__log.length<5000)window.__log.push(t);if(!window.__quiet)console.warn(t);if(!window.__running)status.textContent=t.slice(0,200)},
+  setStatus:t=>{if(t)status.textContent=t},
+  preRun:[function(){
+    FS.mkdir('/scenery'); FS.mkdirTree('/home/web_user/.fgfs');
+    const lp=FS.lookupPath;
+    FS.lookupPath=function(path,opts){try{return lp.call(FS,path,opts)}catch(e){if(e.errno===44&&typeof path==='string'&&path.startsWith('/fgdata'))missing.add(path);throw e}};
+  }]
+};
+</script>
+<script>
+// Desktop GLSL (as FlightGear ships it) -> GLSL ES 3.00 (what WebGL2 accepts).
+window.fgTranslateGLSL=function(src,isFrag){
+  var out=[],ver=null;
+  var lines=src.split('\n');
+  for(var i=0;i<lines.length;i++){
+    var l=lines[i];
+    var m=l.match(/^\s*#\s*version\s+(\d+)/);
+    if(m){ver=parseInt(m[1]);continue;}
+    if(/^\s*#\s*extension/.test(l)) continue;
+    out.push(l);
+  }
+  var body=out.join('\n');
+  if(ver===null||ver<130){ // old-style shader: attribute/varying and built-ins
+    body=body.replace(/\battribute\b/g,'in');
+    body=body.replace(/\bvarying\b/g,isFrag?'in':'out');
+    body=body.replace(/\btexture2D\b/g,'texture').replace(/\btexture3D\b/g,'texture').replace(/\btextureCube\b/g,'texture').replace(/\bshadow2D\b/g,'texture');
+    if(isFrag){ if(/\bgl_FragColor\b/.test(body)){body=body.replace(/\bgl_FragColor\b/g,'fg_FragColor');body='out vec4 fg_FragColor;\n'+body;} }
+  }
+  // qualifiers ES 3.00 does not allow
+  body=body.replace(/layout\s*\(\s*binding\s*=\s*\d+\s*\)\s*/g,'');
+  body=body.replace(/layout\s*\(\s*binding\s*=\s*\d+\s*,\s*/g,'layout(');
+  body=body.replace(/layout\s*\(\s*std140\s*,\s*binding\s*=\s*\d+\s*\)/g,'layout(std140)');
+  if(isFrag) body=body.replace(/layout\s*\(\s*location\s*=\s*\d+\s*\)\s*in\b/g,'in');
+  else body=body.replace(/layout\s*\(\s*location\s*=\s*\d+\s*\)\s*out\b/g,'out');
+  body=body.replace(/\bflat\s+in\b/g,'flat in');
+  // GLSL ES 3.00 strictness
+  body=body.replace(/\buint(\s+\w+\s*=\s*)(\d+)(\s*[;,])/g,'uint$1$2u$3');
+  body=body.replace(/(\b\w+\s*<\s*)FG_NUM_VIEWS\b/g,'$1uint(FG_NUM_VIEWS)');
+  var s1=[],mm,re1=/\bsampler1D\s+(\w+)/g; while((mm=re1.exec(body))) s1.push(mm[1]);
+  body=body.replace(/\bsampler1D\b/g,'sampler2D');
+  s1.forEach(function(v){
+    body=body.replace(new RegExp('\\btexture\\(\\s*'+v+'\\s*,','g'),'fg_tex1D('+v+',');
+    body=body.replace(new RegExp('\\btextureLod\\(\\s*'+v+'\\s*,','g'),'fg_tex1DLod('+v+',');
+    body=body.replace(new RegExp('\\btextureSize\\(\\s*'+v+'\\s*,','g'),'fg_texSize1D('+v+',');
+    body=body.replace(new RegExp('\\btexelFetch\\(\\s*'+v+'\\s*,','g'),'fg_texelFetch1D('+v+',');
+  });
+  body=body.replace(/\b(in|out)\s+(\w+)\s*\{([^}]*)\}\s*(\w+)?\s*(\[[^\]]*\])?\s*;/g,function(m,dir,blk,mem,inst){
+    var names=[],out=[];
+    mem.split(';').forEach(function(d){d=d.replace(/\/\/.*$/gm,'').trim();if(!d)return;var mm=d.match(/^(.*?)(\w+)\s*(\[[^\]]*\])?$/);if(!mm)return;names.push(mm[2]);var ty=mm[1].trim(),q='';var qm=ty.match(/^((?:flat|smooth|noperspective|centroid)\s+)+/);if(qm){q=qm[0];ty=ty.slice(q.length);}out.push(q+dir+' '+ty+' '+blk+'_'+mm[2]+(mm[3]||'')+';');});
+    window.__blk=window.__blk||[];window.__blk.push({blk:blk,inst:inst,names:names});
+    return out.join('\n');});
+  (window.__blk||[]).forEach(function(b){ if(!b.inst)return; b.names.forEach(function(n){body=body.replace(new RegExp('\\b'+b.inst+'\\s*(\\[[^\\]]*\\])?\\s*\\.'+n+'\\b','g'),b.blk+'_'+n);});});
+  if(isFrag){
+    body=body.replace(/^\s*(flat\s+)?in\s+int\s+GEOM_OUT_layer\s*;\s*$/gm,'').replace(/\bGEOM_OUT_layer\b/g,'0');
+    body=body.replace(/\bGEOM_OUT_(\w+)/g,'VS_OUT_$1');
+  }
+  body=body.replace(/textureLod\(([^;]*?),\s*max_lod\s*\)/g,'textureLod($1, float(max_lod))');
+  body=body.replace(/gl_FragCoord\.xy\s*\/\s*fg_ClusteredTileSize/g,'gl_FragCoord.xy / float(fg_ClusteredTileSize)');
+  body=body.replace(/\b(1|2|0)\.0\s*\/\s*textureSize\(([^;]*?)\)\s*;/g,function(m,a,r){return a+'.0 / vec2(textureSize('+r+'));';});
+  body=body.replace(/\(\s*(\w+(?:\.[xyzw])?)\s*(>=|<=|>|<)\s*0\s*\)\s*\?/g,function(m,v,op){return '('+v+' '+op+' 0.0) ?';});
+  if(s1.length) body='int fg_texSize1D(sampler2D s,int l){return textureSize(s,l).x;}\nvec4 fg_texelFetch1D(sampler2D s,int x,int l){return texelFetch(s,ivec2(x,0),l);}\nvec4 fg_tex1D(sampler2D s,float x){return texture(s,vec2(x,0.5));}\nvec4 fg_tex1DLod(sampler2D s,float x,float l){return textureLod(s,vec2(x,0.5),l);}\n'+body;
+  var pre='#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\nprecision highp sampler2DArray;\nprecision highp sampler2DShadow;\nprecision highp samplerCubeShadow;\nprecision highp isampler2D;\nprecision highp usampler2D;\n#define FG_NUM_VIEWS 1\n#define FG_VIEW_ID 0\n#define FG_VIEW_GLOBAL\n#define FG_SAMPLER_2D_MVR sampler2D\n#define FG_USAMPLER_2D_MVR usampler2D\n#define FG_VEC2_MVR(V) V\n#define FG_IVEC2_MVR(V) V\n#define FG_IVEC3_MVR(V) (V).xy\n#define FG_MVR_LAYERS 1\n#define FG_MVR_CELLS 1\n';
+  return pre+body;
+};
+(function(){
+  var gc=HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext=function(t,a){a=a||{}; if(t==='webgl2'||t==='webgl')a.preserveDrawingBuffer=true; return gc.call(this,t,a);};
+  var P=WebGL2RenderingContext.prototype;
+  var cS=P.createShader, sS=P.shaderSource, cmp=P.compileShader, aS=P.attachShader, dS=P.detachShader, lP=P.linkProgram, dsh=P.deleteShader;
+  var info=new WeakMap(); // shader -> {type, body}
+  var progs=new WeakMap(); // program -> [shaders]
+  window.__fails=[]; window.__draws=0; window.__clears=0;
+  window.__used={}; var uP=P.useProgram; P.useProgram=function(pr){ if(pr&&window.__trace){var k=(pr.__tag||'?'); window.__used[k]=(window.__used[k]||0)+1;} return uP.call(this,pr);};
+  window.__curFB=null; window.__drawsScreen=0; window.__drawsFBO=0; window.__lastScreenProg=null;
+  var bFB=P.bindFramebuffer; P.bindFramebuffer=function(t,f){ if(t===this.FRAMEBUFFER||t===this.DRAW_FRAMEBUFFER) window.__curFB=f; return bFB.call(this,t,f);};
+  ['drawArrays','drawElements','drawArraysInstanced','drawElementsInstanced','drawRangeElements'].forEach(function(n){var o=P[n]; if(o)P[n]=function(){window.__draws++; if(window.__curFB===null)window.__drawsScreen++; else window.__drawsFBO++; var r=o.apply(this,arguments); if(window.__trace&&window.__curFB===null){try{var vp0=this.getParameter(this.VIEWPORT);var pp0=this.getParameter(this.CURRENT_PROGRAM);window.__tr=window.__tr||[];if(window.__tr.length<1500)window.__tr.push(['SCREEN',vp0[2],vp0[3],pp0&&pp0.__tag]);}catch(e){}} if(window.__trace&&window.__curFB!==null){try{var vp=this.getParameter(this.VIEWPORT);var pp=this.getParameter(this.CURRENT_PROGRAM);var bb=new Float32Array(4);var ok=1;try{this.readPixels(vp[0]+(vp[2]>>1),vp[1]+(vp[3]>>1),1,1,this.RGBA,this.FLOAT,bb);}catch(e){try{var b8=new Uint8Array(4);this.readPixels(vp[0]+(vp[2]>>1),vp[1]+(vp[3]>>1),1,1,this.RGBA,this.UNSIGNED_BYTE,b8);bb=[b8[0],b8[1],b8[2],b8[3]];}catch(e2){ok=0;}}window.__tr=window.__tr||[];if(window.__tr.length<1500)window.__tr.push([vp[2],vp[3],pp&&pp.__tag,ok?Array.prototype.slice.call(bb).map(function(v){return Math.round(v*1000)/1000}):'err']);}catch(e){}} if(window.__probe&&window.__curFB===null&&(window.__drawsScreen%40)===0){try{var b=new Uint8Array(4);this.readPixels(512,320,1,1,this.RGBA,this.UNSIGNED_BYTE,b);var pr=this.getParameter(this.CURRENT_PROGRAM);window.__px=window.__px||[];window.__px.push([window.__drawsScreen,b[0],b[1],b[2],b[3]]);if(window.__px.length>12)window.__px.shift();}catch(e){}} return r;};});
+  var oc=P.clear; P.clear=function(){window.__clears++;return oc.apply(this,arguments);};
+  var HEAD='#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\nprecision highp sampler2DArray;\nprecision highp sampler2DShadow;\nprecision highp samplerCubeShadow;\nprecision highp isampler2D;\nprecision highp usampler2D;\n#define FG_NUM_VIEWS 1\n#define FG_VIEW_ID 0\n#define FG_VIEW_GLOBAL\n#define FG_SAMPLER_2D_MVR sampler2D\n#define FG_USAMPLER_2D_MVR usampler2D\n#define FG_VEC2_MVR(V) V\n#define FG_IVEC2_MVR(V) V\n#define FG_IVEC3_MVR(V) (V).xy\n#define FG_MVR_LAYERS 1\n#define FG_MVR_CELLS 1\n';
+  P.createShader=function(t){var sh=cS.call(this,t);if(sh)info.set(sh,{type:t,body:""});return sh;};
+  P.shaderSource=function(sh,src){
+    var i=info.get(sh); if(!i)return sS.call(this,sh,src); var isFrag=i.type===this.FRAGMENT_SHADER;
+    var t=fgTranslateGLSL(src,isFrag); i.body=t.slice(HEAD.length); i.raw=src;
+    return sS.call(this,sh,t);
+  };
+  P.compileShader=function(sh){cmp.call(this,sh);};
+  P.attachShader=function(pr,sh){var l=progs.get(pr)||[];l.push(sh);progs.set(pr,l);return aS.call(this,pr,sh);};
+  P.linkProgram=function(pr){
+    var gl=this, l=progs.get(pr)||[];
+    [gl.VERTEX_SHADER,gl.FRAGMENT_SHADER].forEach(function(type){
+      var group=l.filter(function(s){return info.get(s)&&info.get(s).type===type;});
+      if(!group.length) return;
+      var libs=[],mains=[];
+      group.forEach(function(s){(/\bvoid\s+main\s*\(/.test(info.get(s).body)?mains:libs).push(s);});
+      var ordered=libs.concat(mains); if(type===gl.FRAGMENT_SHADER){window.__lastFrag=mains.map(function(s){return info.get(s).body;}).join('\n');}
+      var seen={}; var raw=ordered.map(function(s){return info.get(s).body;}).join('\n').split('\n').filter(function(ln){var t=ln.trim(); if(/^((flat|smooth)\s+)?(uniform|const|in|out)\s[^;{]*;/.test(t)){var key=t.replace(/\/\/.*$/,'').replace(/\b(highp|mediump|lowp)\s+/g,'').replace(/\s+/g,' ').trim();if(seen[key])return false; seen[key]=1;} return true;});
+      // ES 3.00: global initializers must be constant. Move non-const ones into main().
+      var depth=0,moved=[];
+      raw=raw.map(function(ln){
+        var code=ln.replace(/\/\/.*$/,'');
+        var m=(depth===0)&&code.match(/^\s*((?:float|int|uint|vec[234]|ivec[234]|uvec[234]|mat[234]|bool))\s+(\w+)\s*=\s*(.+);\s*$/);
+        var out=ln;
+        if(m&&!/^\s*(const|uniform|in|out|flat|layout)\b/.test(code)){moved.push(m[2]+' = '+m[3]+';'); out=m[1]+' '+m[2]+';';}
+        for(var k=0;k<code.length;k++){var c=code[k]; if(c==='{')depth++; else if(c==='}')depth--;}
+        return out;
+      });
+      var txt=raw.join('\n');
+      if(moved.length) txt=txt.replace(/(\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{)/,'$1\n'+moved.join('\n')+'\n');
+      var merged=HEAD+txt;
+      var ns=cS.call(gl,type); info.set(ns,{type:type,body:merged.slice(HEAD.length)});
+      sS.call(gl,ns,merged); cmp.call(gl,ns);
+      if(!gl.getShaderParameter(ns,gl.COMPILE_STATUS)){
+        var lg=gl.getShaderInfoLog(ns)||''; var errs=lg.split('\n').filter(function(x){return /ERROR/.test(x)});
+        var ctx=[]; errs.slice(0,2).forEach(function(e){var m=e.match(/0:(\d+)/); if(m){var ln=merged.split('\n')[parseInt(m[1])-1]; ctx.push(e.slice(0,120)+' => '+(ln||'').trim().slice(0,140));}});
+        var fn=(ordered.map(function(s){return (info.get(s).raw||'').match(/\/\/\s*(\S+\.(?:vert|frag|glsl))/)}).filter(Boolean)[0]||[])[1];
+        console.log('SHADER_FAIL '+(type===gl.VERTEX_SHADER?'V':'F')+' '+ctx.join(' || ')+' @@ '+merged.slice(HEAD.length).replace(/\n/g,' ').slice(0,100));
+        window.__fails.push(merged);
+      }
+      group.forEach(function(s){dS.call(gl,pr,s);});
+      aS.call(gl,pr,ns); progs.set(pr,(progs.get(pr)||[]).filter(function(s){return group.indexOf(s)<0}).concat([ns]));
+    });
+    try{var fsrc=(window.__lastFrag||''); pr.__tag=(fsrc.match(/uniform\s+\w+\s+\w+/g)||[]).slice(0,4).join(',')+'|'+fsrc.length;}catch(e){}
+    lP.call(gl,pr);
+    if(!gl.getProgramParameter(pr,gl.LINK_STATUS)) console.log('LINK_FAIL '+(gl.getProgramInfoLog(pr)||'').slice(0,250).replace(/\n/g,' | '));
+  };
+})();
+</script>
+<script src="fgdata.js"></script>
+<script src="fgfs.js"></script>
+</body></html>
